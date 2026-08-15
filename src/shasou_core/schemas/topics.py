@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from ..constants import TOPIC_NAMESPACE
 from .common import DataSource, FrozenModel, Modality, ShasouModel
@@ -175,6 +175,23 @@ class TopicContract(ShasouModel):
         default=False,
         description="True の場合 sensor_config の各チャネルに対して 1 トピック存在",
     )
+    topic: str | None = Field(
+        default=None,
+        description=(
+            "非 per_channel 契約の実トピックパス。global_topic=False なら名前空間 "
+            "<ns> 配下の相対パス (例 'vehicle/drive_state')、True なら名前空間を "
+            "前置しない絶対パスの末尾 (例 'clock')。per_channel 契約は導出で決まる "
+            "ので None (resolve_topic_name 参照)。key からの導出はしない — 実際に "
+            "publish される名前は key と一致しないため (例 gt_agent_plan は agent/plan)"
+        ),
+    )
+    global_topic: bool = Field(
+        default=False,
+        description=(
+            "True なら名前空間を前置せず /<topic> になる (clock / tf_static / tf)。"
+            "名前空間の外に立つグローバルトピック"
+        ),
+    )
     required_names: tuple[str, ...] | None = Field(
         default=None, description="JointState の name 配列など固定語彙"
     )
@@ -190,6 +207,21 @@ class TopicContract(ShasouModel):
         ),
     )
     notes: str = ""
+
+    @model_validator(mode="after")
+    def _require_topic_for_non_per_channel(self) -> "TopicContract":
+        """非 per_channel 契約は必ず実トピックパス (topic) を持つ。
+
+        全契約はこのモジュールのモジュールレベル定数なので、設定漏れは import 時に
+        即座に表面化する。この不変条件が resolve_topic_name の非 per_channel 分岐が
+        key への仮の依存に逆戻りするのを防ぐ (以前 f"{ns}/{key}" のままで実トピックと
+        食い違い、収録が静かに落ちた regression の再発防止)。
+        """
+        if not self.per_channel and self.topic is None:
+            raise ValueError(
+                f"非 per_channel 契約 {self.key!r} は topic (実トピックパス) が必須"
+            )
+        return self
 
 
 # --- 共通センサ (実車・CARLA 両方) ------------------------------------------
@@ -233,6 +265,7 @@ RADAR_POINTS = TopicContract(
 )
 IMU_DATA = TopicContract(
     key="imu",
+    topic="imu/data",
     ros_type=RosType.IMU,
     modality=Modality.IMU,
     role=TopicRole.SENSOR,
@@ -241,16 +274,27 @@ IMU_DATA = TopicContract(
 )
 GNSS_FIX = TopicContract(
     key="gnss_fix",
+    topic="gnss/fix",
     ros_type=RosType.NAV_SAT_FIX,
     modality=Modality.GNSS,
     role=TopicRole.SENSOR,
     frame_id="gnss_link",
+    notes=(
+        "<ns>/gnss/fix。GNSS は nuScenes に対応物が無く (ego_pose の材料で "
+        "sample_data ではない) 実質 1 台なので、IMU (<ns>/imu/data) と同じく "
+        "名前空間規約でトピック名を固定する (per_channel 化せず sensor_config にも "
+        "載せない)。"
+        "申し送り: CARLA ブリッジは現在センサ spec の id をトピックセグメントに使い、"
+        "たまたま id='gnss' なので /<ns>/gnss/fix になっているだけで規約保証ではない。"
+        "ブリッジ側で GNSS を IMU 同様にトピック名固定にする修正が別途必要"
+    ),
 )
 
 # --- 車両状態 (共通) --------------------------------------------------------
 
 VEHICLE_DRIVE_STATE = TopicContract(
     key="vehicle_drive_state",
+    topic="vehicle/drive_state",
     ros_type=RosType.ACKERMANN_DRIVE_STAMPED,
     modality=Modality.VEHICLE,
     role=TopicRole.VEHICLE,
@@ -259,6 +303,7 @@ VEHICLE_DRIVE_STATE = TopicContract(
 )
 VEHICLE_PEDALS = TopicContract(
     key="vehicle_pedals",
+    topic="vehicle/pedals",
     ros_type=RosType.JOINT_STATE,
     modality=Modality.VEHICLE,
     role=TopicRole.VEHICLE,
@@ -266,11 +311,11 @@ VEHICLE_PEDALS = TopicContract(
     notes="position に踏み込み量 [0,1]。name は PEDAL_JOINT_NAMES に固定",
 )
 VEHICLE_REVERSE = TopicContract(
-    key="vehicle_reverse", ros_type=RosType.BOOL,
+    key="vehicle_reverse", topic="vehicle/reverse", ros_type=RosType.BOOL,
     modality=Modality.VEHICLE, role=TopicRole.VEHICLE,
 )
 VEHICLE_HANDBRAKE = TopicContract(
-    key="vehicle_handbrake", ros_type=RosType.BOOL,
+    key="vehicle_handbrake", topic="vehicle/handbrake", ros_type=RosType.BOOL,
     modality=Modality.VEHICLE, role=TopicRole.VEHICLE,
 )
 
@@ -278,6 +323,7 @@ VEHICLE_HANDBRAKE = TopicContract(
 
 EVENTS = TopicContract(
     key="events",
+    topic="events",
     ros_type=RosType.EVENT_TAG,
     modality=Modality.VEHICLE,
     role=TopicRole.SENSOR,
@@ -288,6 +334,7 @@ EVENTS = TopicContract(
 
 GT_EGO_ODOM = TopicContract(
     key="gt_ego_odom",
+    topic="gt/ego_odom",
     ros_type=RosType.ODOMETRY,
     modality=Modality.VEHICLE,
     role=TopicRole.GROUND_TRUTH,
@@ -296,6 +343,7 @@ GT_EGO_ODOM = TopicContract(
 )
 GT_OBJECTS = TopicContract(
     key="gt_objects",
+    topic="gt/objects",
     ros_type=RosType.DETECTION3D_ARRAY,
     modality=Modality.VEHICLE,
     role=TopicRole.GROUND_TRUTH,
@@ -312,14 +360,16 @@ GT_OBJECTS = TopicContract(
 )
 GT_AGENT_PLAN = TopicContract(
     key="gt_agent_plan",
+    topic="agent/plan",
     ros_type=RosType.PATH,
     modality=Modality.VEHICLE,
     role=TopicRole.GROUND_TRUTH,
     frame_id="map",
-    notes="PDM-Lite の計画軌跡。E2E 学習資産",
+    notes="<ns>/agent/plan。PDM-Lite の計画軌跡。E2E 学習資産 (key と実トピックが異なる)",
 )
 GT_OBJECT_ATTRIBUTES = TopicContract(
     key="gt_object_attributes",
+    topic="gt/object_attributes",
     ros_type=RosType.STRING,
     modality=Modality.VEHICLE,
     role=TopicRole.GROUND_TRUTH,
@@ -344,21 +394,27 @@ GT_DEPTH_IMAGE = TopicContract(
 
 CLOCK = TopicContract(
     key="clock",
+    topic="clock",
+    global_topic=True,
     ros_type=RosType.CLOCK,
     modality=Modality.VEHICLE,
     role=TopicRole.SIM_ONLY,
-    notes="CARLA のシミュレーション時刻。実車では存在しない",
+    notes="/clock (名前空間外のグローバルトピック)。CARLA のシミュレーション時刻。実車では存在しない",
 )
 TF_STATIC = TopicContract(
     key="tf_static",
+    topic="tf_static",
+    global_topic=True,
     ros_type=RosType.TF_MESSAGE,
     modality=Modality.VEHICLE,
     role=TopicRole.SENSOR,
     qos=TRANSIENT_LOCAL_QOS,
-    notes="base_link -> 各センサの外部パラメータ。動的 tf は記録しない",
+    notes="/tf_static (グローバル)。base_link -> 各センサの外部パラメータ。動的 tf は記録しない",
 )
 TF_DYNAMIC = TopicContract(
     key="tf",
+    topic="tf",
+    global_topic=True,
     ros_type=RosType.TF_MESSAGE,
     modality=Modality.VEHICLE,
     role=TopicRole.SENSOR,
@@ -411,7 +467,13 @@ def contracts_for_source(
 def resolve_topic_name(namespace: str, channel: str, contract: TopicContract) -> str:
     """契約とチャネルから、規約上の期待トピック名を組み立てる (検証補助)。
 
-    実際のトピック名の正は manifest の sensor_config。これは規約側の期待値。
+    per_channel 契約はチャネル名から導出する (camera/depth は専用の末尾、それ以外は
+    /points)。非 per_channel 契約は導出せず、契約が明示的に持つ実トピックパス
+    (`contract.topic`) を使う — key と実トピックは一致しないため
+    (例 gt_agent_plan は agent/plan、clock は名前空間外の /clock)。
+
+    per_channel の primary データ (camera/lidar/radar) は実際のトピック名の正が
+    manifest の sensor_config で、ここが返すのは規約側の期待値。
     """
     ns = namespace.rstrip("/")
     if contract.key == "camera_image":
@@ -422,7 +484,10 @@ def resolve_topic_name(namespace: str, channel: str, contract: TopicContract) ->
         return f"{ns}/gt/depth_{channel.lower()}/image"
     if contract.per_channel:
         return f"{ns}/{channel.lower()}/points"
-    return f"{ns}/{contract.key}"
+    # 非 per_channel: 契約が実トピックパスを明示的に持つ (model_validator が非 None を保証)。
+    if contract.global_topic:
+        return f"/{contract.topic}"
+    return f"{ns}/{contract.topic}"
 
 
 DEFAULT_NAMESPACE = TOPIC_NAMESPACE

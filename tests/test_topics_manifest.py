@@ -21,10 +21,15 @@ from shasou_core.schemas.topics import (
     contracts_for_source,
     resolve_topic_name,
     CAMERA_IMAGE,
+    CLOCK,
+    GNSS_FIX,
+    GT_AGENT_PLAN,
     GT_DEPTH_IMAGE,
+    GT_EGO_ODOM,
     GT_OBJECTS,
     RADAR_POINTS,
     TF_STATIC,
+    VEHICLE_DRIVE_STATE,
 )
 
 
@@ -118,6 +123,33 @@ class TestTopicNames:
     def test_depth_goes_under_gt(self):
         n = resolve_topic_name("/shasou", "CAM_FRONT", GT_DEPTH_IMAGE)
         assert n == "/shasou/gt/depth_cam_front/image"
+
+    def test_non_per_channel_uses_explicit_topic(self):
+        # 実トピックは key から導出できない (agent/plan は gt_agent_plan と一致しない)
+        assert (
+            resolve_topic_name("/shasou", "", VEHICLE_DRIVE_STATE)
+            == "/shasou/vehicle/drive_state"
+        )
+        assert resolve_topic_name("/shasou", "", GT_EGO_ODOM) == "/shasou/gt/ego_odom"
+        assert resolve_topic_name("/shasou", "", GT_AGENT_PLAN) == "/shasou/agent/plan"
+        assert resolve_topic_name("/shasou", "", GNSS_FIX) == "/shasou/gnss/fix"
+
+    def test_global_topics_ignore_namespace(self):
+        # clock / tf_static は名前空間の外に立つ
+        assert resolve_topic_name("/shasou", "", CLOCK) == "/clock"
+        assert resolve_topic_name("/sensing", "", CLOCK) == "/clock"
+        assert resolve_topic_name("/shasou", "", TF_STATIC) == "/tf_static"
+
+    def test_non_per_channel_contract_requires_topic(self):
+        # ガードレール: 非 per_channel で topic 未設定は import/構築時に弾く
+        from shasou_core.schemas.common import Modality
+        from shasou_core.schemas.topics import RosType, TopicContract, TopicRole
+
+        with pytest.raises(ValidationError):
+            TopicContract(
+                key="oops", ros_type=RosType.BOOL,
+                modality=Modality.VEHICLE, role=TopicRole.VEHICLE,
+            )
 
     def test_pedal_names_fixed(self):
         assert PEDAL_JOINT_NAMES == ("throttle_pedal", "brake_pedal")

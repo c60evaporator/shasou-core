@@ -227,15 +227,15 @@ def _expected_suffixes(channel: str, contract: TopicContract) -> set[str]:
     """契約が固定する期待トピック名の「末尾セグメント」候補を返す。
 
     名前空間はデプロイ依存 (sensor_config の実名が正) なので決め打ちせず、
-    規約が固定する末尾のみを見る。resolve_topic_name を名前空間なしで呼ぶと
-    末尾そのものが得られる (例: "/gt/depth_cam_front/image", "/clock")。
-    非 per_channel の論理キーは §5 の名前空間形式 ("/vehicle/drive_state") でも
-    書かれうるため、最初の "_" を "/" に置換した変種も候補に加える。
+    契約が持つ実トピックパスの末尾のみを見る。resolve_topic_name を名前空間なしで
+    呼ぶと末尾そのものが得られる (例: "/vehicle/drive_state", "/agent/plan",
+    "/gt/depth_cam_front/image")。グローバル契約は名前空間を無視して "/clock" /
+    "/tf_static" を返すので、そのまま末尾照合が成立する。
+
+    契約が実トピックパス (contract.topic) を明示的に持つようになったので、以前
+    key から末尾を推測していたヒューリスティック ("_" -> "/" 置換の変種) は不要。
     """
-    suffixes = {resolve_topic_name("", channel, contract)}
-    if not contract.per_channel and "_" in contract.key:
-        suffixes.add("/" + contract.key.replace("_", "/", 1))
-    return suffixes
+    return {resolve_topic_name("", channel, contract)}
 
 
 def _is_observed(observed_topic_names: set[str], suffixes: set[str]) -> bool:

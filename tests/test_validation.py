@@ -95,8 +95,8 @@ _COMMON_TOPICS = {
     "/sensing/cam_front/image_raw/compressed",
     "/sensing/cam_front/camera_info",
     "/sensing/lidar_top/points",
-    "/sensing/imu",
-    "/sensing/gnss_fix",
+    "/sensing/imu/data",
+    "/sensing/gnss/fix",
     "/sensing/events",
     "/sensing/tf_static",
     "/sensing/vehicle/drive_state",
@@ -107,7 +107,7 @@ _COMMON_TOPICS = {
 _GT_TOPICS = {
     "/sensing/gt/ego_odom",
     "/sensing/gt/objects",
-    "/sensing/gt/agent_plan",
+    "/sensing/agent/plan",
     "/sensing/gt/depth_cam_front/image",
     "/clock",
 }

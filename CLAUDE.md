@@ -2,7 +2,7 @@
 このファイルはClaude Code が shasou-core を実装・拡張する際の指針。設計判断の背景と「なぜそうなっているか」を集約する。**コードを書く前に必ず読むこと。**
 
 ## 0. shasou-core とは
-shasou (車窓, *shasō*) エコシステムの共有スキーマ・規約パッケージ。実車/CARLAで収集したEnd-to-end自動運転向けデータをnuScenes形式へ変換する一連のツール群が、この1パッケージの契約を共有する。まずはshasouエコシステムの概要について解説する
+shasou (車窓, *shasō*) エコシステムの共有スキーマ・規約パッケージ。実車/CARLAで収集したEnd-to-end自動運転向けデータを、OpenLABEL の概念に基づくレコードとして保持・キュレーションし、nuScenes 形式等へ出力する一連のツール群が、この1パッケージの契約を共有する。まずはshasouエコシステムの概要について解説する
 ### shasou eco system概要
 shasouエコシステムは、以下のフローでEnd-to-end自動運転向けのデータ収集・キュレーションを実施
 
@@ -10,7 +10,7 @@ shasouエコシステムは、以下のフローでEnd-to-end自動運転向け�
 flowchart LR
     A["車載収録<br/><span style='font-size:16px'>ROS 2 / MCAP</span>"]
     B["生データ保管<br/><span style='font-size:16px'>bag・校正・タグ</span>"]
-    C["nuScenes互換データ変換<br/><span style='font-size:16px'>Raw層への取り込み</span>"]
+    C["OpenLABELレコード変換<br/><span style='font-size:16px'>Raw層への取り込み</span>"]
     D["Scene切り取り<br/><span style='font-size:16px'>Scene境界作成</span>"]
     E["nuScenes形式出力<br/><span style='font-size:16px'>nuScenes JSON出力</span>"]
     A --> B --> C --> D --> E
@@ -18,7 +18,7 @@ flowchart LR
 
 shasouエコシステムは、以下4リポジトリから構成される
 - **shasou-recorder**: Jetson等で動作させ、車載収録を実施するツールキット (ROS 2 / MCAP)。想定している概要は`docs/recorder_summary.md`も参照
-- **shasou-studio**: recorderで取得したデータをインポートして保管し、nuScenes互換データ変換、Scene切り取り、nuScenes形式出力等を実施するためのWebアプリ。データキュレーションのための分析機能も含む
+- **shasou-studio**: recorderで取得したデータをインポートして保管し、OpenLABEL の概念に基づくレコードへの変換 (Raw層取り込み)、Scene切り取り、nuScenes形式出力等を実施するためのWebアプリ。データキュレーションのための分析機能も含む。**内部の保持形式は OpenLABEL の概念 (objects / actions / events / contexts / frames / streams / coordinate_systems) でモデル化した DB で、nuScenes は出力形式の 1 つ**にすぎない (§7)
 - **shasou-core** (本リポジトリ): 上記 2 つが共有するmanifestスキーマ・MCAPトピック規約・trajectory成果物形式をPydantic + JSON Schemaで定義
 - **shasou-msgs**: shasou-recorderとのやり取りに使用するROSメッセージ
 
@@ -159,7 +159,8 @@ sample 等の token は Raw 層で採番し、Scene 切り出しが変わって�
 `derived_token()` (uuid5) で決定的に生成し、再エクスポートで安定させる。
 
 ### 2.3 内部表現は正規化、出力表現は互換優先
-内部は正規化して持ち、nuScenes 出力時に互換のため複製・並び替えする。
+内部 (studio の OpenLABEL 概念ベースの DB) は正規化して持ち、nuScenes 出力時に
+互換のため複製・並び替えする。
 - ego_pose は内部で正規化 (同時トリガならスイープ 1 ポーズ)、出力で sample_data
   ごとに複製 (nuScenes は ego_pose:sample_data = 1:1 を仮定)
 - quaternion は内部 ROS 順 (xyzw)、nuScenes 出力で (wxyz) へ並び替え
@@ -181,6 +182,32 @@ core は台数構成を固定しない。core が持つのは**命名規約** (`
 - センサフレーム = チャネル名小文字。カメラは `_optical` を追加 (Z前/X右/Y下)
 - 画像トピックの frame_id は光学フレーム
 - 動的 tf (map→base_link) は bag に記録しない。ego pose はトピック/trajectory で表現
+- OpenLABEL の座標系との対応は §7.2 (`base_link` = `vehicle-iso8855`。nuScenes の
+  global は `odom` ではなく `map`)
+
+### 2.7 時刻同期は「行わず、記録し、測る」
+gPTP による時刻同期やハードウェアトリガによる撮像タイミング同期は、**センサ・
+ドライバ・OS (ptp4l / phc2sys 等) の責務**であり、core / recorder は同期処理も
+時刻補正も行わない。core / recorder の責務は次の 2 つだけ:
+
+1. **どう同期していたかを記録する** — 同期方式・stamp の意味・トリガグループは
+   リグ設計で決まる静的な事実なので platform 定義 (`ChannelSpec`) に宣言する (§3 残タスク)
+2. **実際に同期できていたかを測る** — 受信遅延・トリガグループ内のずれを
+   health に計測値として残す (良否判定は持たない: §4.4)
+
+時刻の意味づけ:
+- `header.stamp` = **センサが取得した時刻** (カメラは露光、LiDAR はスキャン)。
+  どの瞬間 (開始/中央/終了) かは `ChannelSpec.stamp_reference` が宣言する。
+  stamp を書き換えたり補正したりしない (§2.1)
+- bag の記録時刻 (MCAP の log_time) = **recorder の受信時刻** (ノードの時計)。
+  両方が bag に残るので、受信遅延 (log_time − header.stamp) はいつでも再計算できる
+- 実車では recorder ホスト (Jetson) のシステム時計も PTP の時刻系に入っている
+  必要がある (受信時刻と stamp が同じ時刻系で比較できるため)。CARLA では両方とも
+  sim 時刻 (`/clock`, use_sim_time)
+
+この方針により、同期品質の判断 (例: nuScenes 出力時に「何 ms 以内なら同じ sample
+とみなすか」の許容幅) は、宣言 (platform) と実測 (health / bag) を材料に studio が
+行える。
 
 ---
 
@@ -212,6 +239,59 @@ core は台数構成を固定しない。core が持つのは**命名規約** (`
 | 箇所 | やること |
 |---|---|
 | `validation.py` の `TODO(next)` | `ChannelSpec.nominal_mount` (設計搭載位置) と `SensorExtrinsics` (実測) の乖離検証。許容閾値 (並進 [m] / 回転 [rad]) の設計が必要 |
+| `schemas/platform.py` (0.6.0) | 時刻同期の**宣言**を `ChannelSpec` に追加 (§2.7)。下記「時刻同期の宣言」参照 |
+| `schemas/health.py` (0.6.0) | 時刻同期の**計測値の器**を追加 (§2.7)。下記「時刻同期の計測」参照 |
+| `validation.py` (0.6.0) | 同期宣言の横断検証。下記参照 |
+| OpenLABEL プロファイル (要設計) | studio の内部表現と出力で共有する shasou の OpenLABEL 規約 (§7.5)。置き場所 (frames.py に座標系名を足すか、新モジュールか) から設計する |
+| 同期状態トピック (後回し) | PTP のロック状態・マスターとの時刻差を時系列で残す `sync/status` 契約。別ノードが publish し recorder は録るだけ (recorder が ptp4l 等を直接叩かない)。必要になってから topics.py に追加 |
+
+#### 時刻同期の宣言 (`schemas/platform.py`)
+すべて Optional で追加する (既存の platform 定義は壊れない)。語彙の enum は
+platform.py を定義元とする。
+
+```python
+class TimeSyncMethod(str, Enum):
+    NONE = "none"                  # 同期なし (ホスト受信時刻を stamp にしている等)
+    NTP = "ntp"
+    PTP = "ptp"                    # gPTP / IEEE 1588
+    DEVICE_CLOCK = "device_clock"  # デバイス時計をホスト時刻へ換算 (RealSense global time 等)
+    SIM = "sim"                    # CARLA 同期モード (全センサ同一 tick)
+
+class StampReference(str, Enum):
+    # header.stamp が取得区間のどの瞬間か。カメラ=露光、LiDAR/RADAR=スキャン
+    ACQUISITION_START = "acquisition_start"
+    ACQUISITION_MID = "acquisition_mid"
+    ACQUISITION_END = "acquisition_end"
+    HOST_RECEIVE = "host_receive"  # 取得時刻ではなくホスト受信時刻 (同期品質は最低)
+
+# ChannelSpec に追加
+time_sync: Optional[TimeSyncMethod] = None
+stamp_reference: Optional[StampReference] = None
+trigger_group: Optional[str] = None          # 同一トリガで取得するチャネルの組 (小文字 snake_case)
+trigger_phase_offset_ns: Optional[int] = None  # グループ基準からの意図した位相差
+                                               # (LiDAR 回転位相に合わせたカメラトリガ等)
+```
+
+- `trigger_phase_offset_ns` は `trigger_group` 指定時のみ許す (model_validator)
+- 宣言は**構成上の事実**であって計測値ではない (§4.1 の宣言/実測の切り分けと同じ)
+- 変更は SCHEMA_VERSION 0.6.0 (追加のみ)。jsonschema は v1 のまま
+
+#### 時刻同期の計測 (`schemas/health.py`)
+計測値の器に徹する (§4.4)。recorder はオンライン累積 (O(1) メモリ) で埋めるので、
+分位点は固定ビンのヒストグラムで持つ (全サンプルを保持しない)。
+
+- `TopicStat` に受信遅延 (`log_time − header.stamp`) の統計: min / max / mean と
+  固定ビン (対数スケール) のヒストグラム。header.stamp を持つトピックのみ。
+  **負値を許す** (負や大きな定数オフセットは「時計が合っていない」「ドライバが受信
+  時刻を stamp にしている」「PTP が外れた」の兆候で、それを検出するための値だから)
+- トリガグループごとのずれ (`TriggerGroupSkew` 等): グループ内チャネルの stamp 差の
+  min / max / mean とヒストグラム。recorder の値は近似 (直近数件のリングバッファで
+  対応付け)。**正確な値は studio が取り込み時に bag から算出**する (bag が正: §2.1)
+
+#### 同期宣言の横断検証 (`validation.py`)
+- 同じ `trigger_group` のチャネルが 1 つしかない → WARNING (グループの意味が無い)
+- source=carla で `time_sync` が `sim` 以外 → WARNING
+- source=real で `time_sync=sim` → ERROR
 
 ---
 
@@ -370,6 +450,7 @@ GNSS 生観測 (PPK 用)、生 CAN (`can_msgs/Frame`)。DBC 再デコード可�
 - LiDAR `rotation_frequency` = sim レート (20) に合わせる (1 tick 1 周)
 - BBox extent は半寸法 → 2 倍。size 並びは w,l,h
 - 全センサ 20Hz 同時トリガ = 同時トリガパターン。ego_pose は sample_data ごとに複製
+  (platform では全チャネル `time_sync=sim`・同一 `trigger_group` として宣言する)
 - キーフレーム = 10 tick ごと (2Hz)
 
 ---
@@ -400,7 +481,78 @@ LocalFileProvider でスタンドアロンも可)。使用した定義の版を 
 
 ---
 
-## 7. 開発コマンド
+## 7. studio の内部表現 (OpenLABEL) との対応 (参考)
+
+studio は Raw 層を **ASAM OpenLABEL (1.0.0) の概念**で保持し、nuScenes は出力形式の
+1 つとして扱う。core はこの対応の前提となる規約 (座標系・チャネル名・時刻・同期
+宣言) を提供する。studio の実装詳細は studio 側の責務だが、core の変更がこの対応を
+壊さないよう要点をここに残す。
+
+### 7.1 なぜ OpenLABEL か / 保持の仕方
+- 同期情報・イベント・ODD 等の意味情報を標準の器 (streams の sync、events / actions、
+  contexts、オントロジー参照) で持てる。nuScenes は 6 カメラ・固定クラス・2Hz
+  キーフレーム前提で、これらを持つ場所が無い
+- ASAM ファミリー (OpenSCENARIO / OpenODD) とシナリオ・タグの語彙を揃えられる
+- **OpenLABEL の JSON ファイルを内部の保持形式そのものにはしない。** 長い drive を
+  1 JSON に入れると巨大で検索できないため、studio は OpenLABEL の概念で正規化した
+  DB (PostGIS) に持ち、OpenLABEL JSON は入出力 (交換) 形式とする
+- 仕様の自由度が高いので、**shasou プロファイル** (§7.5) で書き方を固定する
+
+### 7.2 座標系の対応
+| shasou (core) | OpenLABEL | nuScenes | 備考 |
+|---|---|---|---|
+| `base_link` | `vehicle-iso8855` (local_cs) | ego | いずれも後軸中心の路面投影・x 前 y 左 z 上。完全一致 |
+| センサフレーム (チャネル名小文字) | sensor_cs (名前はチャネル名) | calibrated_sensor | |
+| `map` (ego_odom の pose の親) | `map` 系の scene_cs (または map-UTM) | global | **`odom` ではない** |
+| (オドメトリ由来の軌跡を表すときのみ) | `odom` (scene_cs) | — | |
+
+- OpenLABEL の `odom` は「ほぼ世界に固定」で ego からの変換が連続であることだけを
+  保証する (ドリフトを許す)。nuScenes の global は地図に対して自己位置推定した地図
+  座標なので `map` 系に対応させる。CARLA の world (右手系変換済み) は map と odom を兼ねる
+- map 系への変換がどの trajectory artifact 由来かを必ず記録する (1 drive 多軌跡: §3 trajectory.py)
+
+### 7.3 フレームとストリーム
+OpenLABEL の多ストリーム同期の分類では「異なる周波数・master frame index が 1 本の
+ストリームに従う」ケース。ただし基準は「最も遅い」ではなく**基準ストリーム**:
+
+- master frame = 基準 LiDAR の全スイープ (LiDAR が無いリグは基準カメラの全フレーム)。
+  CAN / GNSS 等フレームにならない高頻度ストリームは対象外
+- nuScenes のキーフレーム (2Hz) は master を間引くのではなく frame_properties の
+  印で表す (間引くと sweep を表現できない)
+- 他ストリームの対応フレームは**フレームごとにタイムスタンプ付き**で記録する
+  (仕様の jitter ケース)。実機は厳密に周期的でないので、フレーム番号の算術で
+  対応付けない
+- master に対応しないフレーム (図の Camera1 の 0, 2, 3, 5 等) は OpenLABEL に
+  現れない。**全フレームの台帳は Raw 層の bag 索引**が持ち、nuScenes の sweeps は
+  そこから生成する
+- platform の同期宣言 (§2.7) は stream_properties (`stamp_reference` → aperture
+  系プロパティ等) に写す
+
+### 7.4 アノテーションの座標系
+- **3D アノテーションは基準センサ (master ストリームの LiDAR) の座標系で、master
+  フレームの時刻のものとして保持する。** 2D はその画像のカメラ座標系
+- 理由は §2.1: 世界座標で持つと、その時点の軌跡とキャリブが焼き込まれ、自己位置
+  推定のやり直しやキャリブ差し替えで点群とボックスがずれる。センサ座標なら
+  アノテーションは「合わせた点群」に対して正しいまま
+- 世界座標 (nuScenes の global、トラックの速度、OpenSCENARIO 出力等) は**出力時に**
+  選んだ trajectory / calibration から導出する
+- **nuScenes 出力時に `trajectory_id` / `calib_id` を出力記録に残す。** nuscenes-viewer
+  から逆流するアノテーションは global 座標なので、同じ軌跡・キャリブで逆変換して
+  センサ座標へ戻す (別の軌跡で戻すと静かにずれる)
+- OpenLABEL object の uid ⇔ nuScenes instance_token は `derived_token()` で決定的に
+  対応付ける (§2.2)。往復で対応が崩れないこと
+
+### 7.5 shasou OpenLABEL プロファイル (要設計: §3 残タスク)
+studio の取り込み・出力と外部ツールが共有する規約。少なくとも以下を決める:
+- 座標系名 (`vehicle-iso8855` / `map` / `odom` / センサ = チャネル名)。仕様内で
+  `geospatial-wgs84` と `geographic-wgs84` の表記揺れがあるので採用名を明記する
+- ストリーム名 = チャネル名、基準ストリームの選び方、キーフレームの印のキー
+- manifest (weather / location / tags) と ODD 項目を contexts へ写す規則
+- events.jsonl の `EventType` → OpenLABEL events / actions の写像
+
+---
+
+## 8. 開発コマンド
 
 ```bash
 pip install -e ".[dev,io]"     # 開発セットアップ

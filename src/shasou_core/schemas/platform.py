@@ -18,6 +18,7 @@ platform は車種を vehicle_type (VehicleType への参照 ID) で指すだけ
 from __future__ import annotations
 
 import math
+import re
 from enum import Enum
 from typing import Optional
 
@@ -25,6 +26,42 @@ from pydantic import Field, field_validator, model_validator
 
 from ..constants import channel_modality, is_valid_channel_name
 from .common import Modality, Pose, ShasouModel
+
+
+# trigger_group の命名規約。小文字英字で始まり、小文字英数字とアンダースコアのみ。
+# 理由も実装も events.py の source (SOURCE_PATTERN) / manifest.py の tags
+# (TAG_KEY_PATTERN) と同じ: 表記揺れ ("front_trigger" / "Front_Trigger") が混ざると
+# 同じトリガ組が別グループに割れてしまう。ただし定数は platform.py にローカルに
+# 置く — events からの import は「トリガグループがイベント source の規約に従う」
+# という誤読を招く (§4.9 で TAG_KEY_PATTERN を manifest に置いたのと同じ判断)。
+TRIGGER_GROUP_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+class TimeSyncMethod(str, Enum):
+    """チャネルの時刻同期方式 (構成上の宣言。§2.7)。
+
+    「どう同期していたか」という**リグ設計で決まる静的な事実**を宣言する。
+    core / recorder は同期処理そのものは行わない (ドライバ / OS の責務)。
+    """
+
+    NONE = "none"                  # 同期なし (ホスト受信時刻を stamp にしている等)
+    NTP = "ntp"
+    PTP = "ptp"                    # gPTP / IEEE 1588
+    DEVICE_CLOCK = "device_clock"  # デバイス時計をホスト時刻へ換算 (RealSense global time 等)
+    SIM = "sim"                    # CARLA 同期モード (全センサ同一 tick)
+
+
+class StampReference(str, Enum):
+    """header.stamp が取得区間のどの瞬間を指すか (構成上の宣言。§2.7)。
+
+    カメラは露光、LiDAR / RADAR はスキャンの、どの瞬間かを宣言する。stamp を
+    書き換えたり補正したりはしない (§2.1)。
+    """
+
+    ACQUISITION_START = "acquisition_start"
+    ACQUISITION_MID = "acquisition_mid"
+    ACQUISITION_END = "acquisition_end"
+    HOST_RECEIVE = "host_receive"  # 取得時刻ではなくホスト受信時刻 (同期品質は最低)
 
 
 class CameraIntrinsicsModel(str, Enum):
@@ -88,6 +125,30 @@ class ChannelSpec(ShasouModel):
         default=None,
         description="カメラ構成情報。modality=camera のときのみ指定可",
     )
+    # 時刻同期の宣言 (§2.7)。すべて Optional で、既存の platform 定義 (0.5.0 以前)
+    # はそのまま読める。宣言は構成上の事実であって計測値ではない (計測は health)。
+    time_sync: Optional[TimeSyncMethod] = Field(
+        default=None,
+        description="このチャネルの時刻同期方式 (gPTP / sim 等)。宣言は任意",
+    )
+    stamp_reference: Optional[StampReference] = Field(
+        default=None,
+        description="header.stamp が取得区間のどの瞬間を指すか (露光開始/中央/終了 等)",
+    )
+    trigger_group: Optional[str] = Field(
+        default=None,
+        description="同一トリガで取得するチャネルの組 (小文字 snake_case)。"
+        "同じ値を持つチャネルが 1 つのトリガグループを成す",
+    )
+    # グループ共通のトリガ時刻から見た、このチャネルの意図した stamp の位相差 [ns]。
+    # **基準チャネルからの相対値ではなくチャネルごとの絶対値**とする (基準チャネルの
+    # 選び方に依存させないため)。LiDAR の回転位相に合わせてカメラのトリガをずらす
+    # 構成等を表す。skew の残差計算 (health 側) はこの offset を各チャネルから差し引く。
+    trigger_phase_offset_ns: Optional[int] = Field(
+        default=None,
+        description="trigger_group 共通トリガからの意図した位相差 [ns] (チャネルごとの絶対値)。"
+        "trigger_group 指定時のみ許可",
+    )
 
     @field_validator("channel")
     @classmethod
@@ -96,12 +157,33 @@ class ChannelSpec(ShasouModel):
             raise ValueError(f"チャネル名が命名規約違反: {v!r}")
         return v
 
+    @field_validator("trigger_group")
+    @classmethod
+    def _valid_trigger_group(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and not TRIGGER_GROUP_PATTERN.match(v):
+            raise ValueError(
+                f"trigger_group が命名規約違反: {v!r}. "
+                "小文字英字で始まり、小文字英数字とアンダースコアのみ許容"
+            )
+        return v
+
     @model_validator(mode="after")
     def _camera_config_only_for_camera(self) -> "ChannelSpec":
         if self.camera is not None and self.modality != Modality.CAMERA:
             raise ValueError(
                 f"{self.channel}: camera 構成は modality=camera のチャネルのみ "
                 f"(宣言: {self.modality.value})"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _phase_offset_requires_group(self) -> "ChannelSpec":
+        # 位相差はトリガグループ共通のトリガ時刻を基準にした値なので、グループの
+        # 宣言が無ければ意味を持たない。宣言漏れを静かに通さず弾く。
+        if self.trigger_phase_offset_ns is not None and self.trigger_group is None:
+            raise ValueError(
+                f"{self.channel}: trigger_phase_offset_ns は trigger_group "
+                "指定時のみ許可される"
             )
         return self
 
@@ -127,6 +209,28 @@ class Platform(ShasouModel):
 
     def channels_by_modality(self, modality: Modality) -> list[str]:
         return [c.channel for c in self.sensor_rig if c.modality == modality]
+
+    def trigger_groups(self) -> dict[str, list[ChannelSpec]]:
+        """trigger_group ごとのチャネル一覧を返す。
+
+        - 各グループのリストは **sensor_rig の出現順** とし、その **先頭を
+          「基準チャネル」** とする。recorder (skew 計測) と studio (bag からの
+          正確な算出) が同じ基準でずれを計算できるよう、基準の決め方を core の
+          ここ 1 か所だけに置く。sensor_rig を並べ替えると基準も変わるが、
+          `trigger_phase_offset_ns` は基準からの相対値ではなくチャネルごとの
+          絶対値なので、宣言を書き直す必要は無い。
+        - trigger_group を宣言していないチャネルは含めない。
+        - **チャネルが 1 つしかないグループも返す** (グループの意味が無い旨の判定は
+          validation.py の責務で、ここでは事実をそのまま返す)。
+
+        戻り値は挿入順を保つ dict (キーの初出が sensor_rig 中で早いグループが先)。
+        """
+        groups: dict[str, list[ChannelSpec]] = {}
+        for spec in self.sensor_rig:
+            if spec.trigger_group is None:
+                continue
+            groups.setdefault(spec.trigger_group, []).append(spec)
+        return groups
 
     @field_validator("sensor_rig")
     @classmethod

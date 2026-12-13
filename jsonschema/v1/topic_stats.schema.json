@@ -1,5 +1,33 @@
 {
   "$defs": {
+    "ChannelSkew": {
+      "additionalProperties": false,
+      "description": "トリガグループ内の 1 チャネルの、基準チャネルに対する stamp ずれ。\n\nunmatched_count は、このチャネルのメッセージのうち基準 stamp と対応付けられ\nなかった件数。residual.count + unmatched_count = 集計対象になったこのチャネルの\n件数となる。\n\n**フレーム落ちの指標ではない。** 落ちたフレームはメッセージ自体が無く、どちらの\n件数にも現れない。フレーム落ちは TopicStat.drop_rate で見る。",
+      "properties": {
+        "channel": {
+          "description": "対象チャネル名",
+          "title": "Channel",
+          "type": "string"
+        },
+        "residual": {
+          "$ref": "#/$defs/TimingStats",
+          "description": "残差 (stamp_ch − offset_ch) − (stamp_ref − offset_ref) の統計 [ns]。符号付き。trigger_phase_offset_ns が None のチャネルは offset=0 とみなす"
+        },
+        "unmatched_count": {
+          "default": 0,
+          "description": "このチャネルのメッセージのうち、基準 stamp と対応付けられなかった件数。residual.count との和が集計対象の件数。フレーム落ちの指標ではない (それは TopicStat.drop_rate)",
+          "minimum": 0,
+          "title": "Unmatched Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel",
+        "residual"
+      ],
+      "title": "ChannelSkew",
+      "type": "object"
+    },
     "DiskStats": {
       "additionalProperties": false,
       "description": "収録中のディスク状況。収録失敗の兆候を残す。すべて任意。",
@@ -48,6 +76,102 @@
         }
       },
       "title": "DiskStats",
+      "type": "object"
+    },
+    "Histogram": {
+      "additionalProperties": false,
+      "description": "固定ビンのヒストグラム (オンライン累積で埋める。全サンプルは保持しない)。\n\nbin_edges_ns をファイル自身が持つ (自己記述的)。既定ビン\n(DEFAULT_TIMING_BIN_EDGES_NS) を将来変えても、過去のファイルは自分の境界で\n解釈できる。",
+      "properties": {
+        "bin_edges_ns": {
+          "description": "ビン境界 [ns]。狭義単調増加。負値も許す (§2.7)",
+          "items": {
+            "type": "integer"
+          },
+          "title": "Bin Edges Ns",
+          "type": "array"
+        },
+        "counts": {
+          "description": "各ビンの件数。長さ = len(bin_edges_ns)+1。先頭 = 最初の境界未満 (アンダーフロー)、末尾 = 最後の境界以上 (オーバーフロー)。中間のビンは下端を含み上端を含まない",
+          "items": {
+            "type": "integer"
+          },
+          "title": "Counts",
+          "type": "array"
+        }
+      },
+      "required": [
+        "bin_edges_ns",
+        "counts"
+      ],
+      "title": "Histogram",
+      "type": "object"
+    },
+    "TimingStats": {
+      "additionalProperties": false,
+      "description": "時間差 (受信遅延・トリガずれ等) のオンライン統計。\n\n時刻は ns 整数の規約に従い (§2 単位規約)、mean も丸めた int で持つ。受信遅延や\nずれは負にもなりうる (§2.7) ので min/max/mean に下限は課さない。\n\ncount=0 (サンプルが 1 件も無い) のときは min/max/mean/histogram をすべて None に\nする。count>0 のときは min/max/mean が必須 (histogram は任意)。histogram を\n持つ場合、その合計件数は count と一致する。\n\nこれらは良否判定 (§4.4) ではなく、値どうしが矛盾しないことの検査。矛盾した\n計測値は書き手のバグなので受け付けない。",
+      "properties": {
+        "count": {
+          "description": "サンプル数",
+          "minimum": 0,
+          "title": "Count",
+          "type": "integer"
+        },
+        "histogram": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Histogram"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "分布 (固定ビン)。保持しない運用なら None"
+        },
+        "max_ns": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "最大値 [ns]",
+          "title": "Max Ns"
+        },
+        "mean_ns": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "平均値 [ns] (ns 整数へ丸め)",
+          "title": "Mean Ns"
+        },
+        "min_ns": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "最小値 [ns] (負もありうる)",
+          "title": "Min Ns"
+        }
+      },
+      "required": [
+        "count"
+      ],
+      "title": "TimingStats",
       "type": "object"
     },
     "TopicStat": {
@@ -160,6 +284,18 @@
           "title": "Message Count",
           "type": "integer"
         },
+        "stamp_latency": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimingStats"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "受信時刻 (bag の記録時刻 log_time) − header.stamp の統計 [ns]。header.stamp を持つトピックのみ。負値や大きな定数オフセットは時計不一致の兆候なので捨てずに残す (§2.7)"
+        },
         "topic_name": {
           "description": "実トピック名 (manifest の値と対応)",
           "title": "Topic Name",
@@ -171,6 +307,36 @@
         "message_count"
       ],
       "title": "TopicStat",
+      "type": "object"
+    },
+    "TriggerGroupSkew": {
+      "additionalProperties": false,
+      "description": "1 トリガグループ内の、基準チャネルに対する各チャネルの stamp ずれ。\n\n基準チャネルは platform の `Platform.trigger_groups()` が返すリストの先頭\n(= sensor_rig の出現順先頭)。residual の定義は ChannelSkew を参照。\n\n**recorder が埋める値は近似**で、収録中に直近数件のリングバッファで基準との\n対応付けをした結果にすぎない。**正確な値は studio が取り込み時に bag から\n算出する** (一次データである bag が正: §2.1)。\n\nここで検査するのはファイル単体で分かる矛盾だけ。channels が実際にそのグループの\nメンバーか等、platform との突き合わせは validation.py の責務。",
+      "properties": {
+        "channels": {
+          "description": "基準チャネルを除く各チャネルの残差統計",
+          "items": {
+            "$ref": "#/$defs/ChannelSkew"
+          },
+          "title": "Channels",
+          "type": "array"
+        },
+        "group": {
+          "description": "trigger_group 名 (platform の宣言と対応)",
+          "title": "Group",
+          "type": "string"
+        },
+        "reference_channel": {
+          "description": "基準チャネル (グループ先頭)",
+          "title": "Reference Channel",
+          "type": "string"
+        }
+      },
+      "required": [
+        "group",
+        "reference_channel"
+      ],
+      "title": "TriggerGroupSkew",
       "type": "object"
     }
   },
@@ -199,7 +365,7 @@
       "type": "integer"
     },
     "schema_version": {
-      "default": "0.5.0",
+      "default": "0.6.0",
       "description": "書き込み時の shasou-core スキーマ版",
       "title": "Schema Version",
       "type": "string"
@@ -210,6 +376,14 @@
         "$ref": "#/$defs/TopicStat"
       },
       "title": "Stats",
+      "type": "array"
+    },
+    "trigger_group_skews": {
+      "description": "トリガグループごとの stamp ずれ (基準チャネル基準)。宣言された trigger_group が無ければ空",
+      "items": {
+        "$ref": "#/$defs/TriggerGroupSkew"
+      },
+      "title": "Trigger Group Skews",
       "type": "array"
     }
   },

@@ -19,6 +19,7 @@ from shasou_core.schemas.platform import (
     CameraIntrinsicsModel,
     ChannelSpec,
     Platform,
+    TimeSyncMethod,
 )
 from shasou_core.schemas.vehicle import Vehicle
 from shasou_core.validation import (
@@ -29,6 +30,7 @@ from shasou_core.validation import (
     validate_drive,
     validate_manifest_against_platform,
     validate_observed_topics,
+    validate_time_sync,
     validate_vehicle_consistency,
     validate_vehicle_consistency_by_ids,
 )
@@ -520,6 +522,97 @@ class TestVehicleConsistencyByIds:
             validate_vehicle_consistency_by_ids(
                 vehicle, platform_id="platform_test", vehicle_id="v01")
         )
+
+
+class TestTimeSync:
+    """時刻同期の宣言 (§2.7) の横断検証。"""
+
+    def _sync_platform(self, source_is_carla, *, extra=()):
+        """全センサを同一トリガグループ・同一 time_sync で宣言した platform。
+
+        tests/fixtures の CARLA platform に相当する例: CARLA は全センサ 20Hz
+        同時トリガなので、全チャネルを time_sync=sim・同一 trigger_group にする。
+        """
+        method = TimeSyncMethod.SIM if source_is_carla else TimeSyncMethod.PTP
+        channels = [
+            ChannelSpec(channel="CAM_FRONT", modality=Modality.CAMERA,
+                        time_sync=method, trigger_group="rig"),
+            ChannelSpec(channel="LIDAR_TOP", modality=Modality.LIDAR,
+                        time_sync=method, trigger_group="rig"),
+        ]
+        channels.extend(extra)
+        return Platform(
+            platform_id="platform_test", vehicle_type="lincoln", sensor_rig=channels)
+
+    def test_carla_all_sim_same_group_is_clean(self):
+        # CARLA の規約どおり (全センサ sim・同一グループ) なら Issue ゼロ
+        r = validate_time_sync(self._sync_platform(True), DataSource.CARLA)
+        assert r.ok
+        assert not r.issues
+
+    def test_real_ptp_same_group_is_clean(self):
+        r = validate_time_sync(self._sync_platform(False), DataSource.REAL)
+        assert r.ok
+        assert not r.issues
+
+    def test_singleton_trigger_group_is_warning(self):
+        singleton = ChannelSpec(
+            channel="RADAR_FRONT", modality=Modality.RADAR,
+            time_sync=TimeSyncMethod.PTP, trigger_group="radar_only")
+        r = validate_time_sync(
+            self._sync_platform(False, extra=(singleton,)), DataSource.REAL)
+        assert r.ok  # WARNING は ok を落とさない
+        assert "trigger_group_singleton" in _codes(r, Severity.WARNING)
+
+    def _rate_platform(self, cam_hz, lidar_hz, lidar_group="rig"):
+        return Platform(
+            platform_id="platform_test", vehicle_type="lincoln", sensor_rig=[
+                ChannelSpec(channel="CAM_FRONT", modality=Modality.CAMERA,
+                            trigger_group="rig", expected_hz=cam_hz),
+                ChannelSpec(channel="LIDAR_TOP", modality=Modality.LIDAR,
+                            trigger_group=lidar_group, expected_hz=lidar_hz),
+            ])
+
+    def test_group_rate_mismatch_is_warning(self):
+        r = validate_time_sync(self._rate_platform(20.0, 10.0), DataSource.REAL)
+        assert r.ok
+        (issue,) = r.issues
+        assert (issue.severity, issue.code) == (
+            Severity.WARNING, "trigger_group_rate_mismatch")
+        assert issue.context["expected_hz"] == {"CAM_FRONT": 20.0, "LIDAR_TOP": 10.0}
+
+    @pytest.mark.parametrize("cam_hz,lidar_hz", [(20.0, 20.0), (20.0, None), (None, None)])
+    def test_group_rate_equal_or_undeclared_is_clean(self, cam_hz, lidar_hz):
+        r = validate_time_sync(self._rate_platform(cam_hz, lidar_hz), DataSource.REAL)
+        assert not r.issues
+
+    def test_rate_is_not_compared_across_groups(self):
+        r = validate_time_sync(
+            self._rate_platform(20.0, 10.0, lidar_group="other"), DataSource.REAL)
+        assert "trigger_group_rate_mismatch" not in _codes(r, Severity.WARNING)
+
+    def test_carla_non_sim_is_warning(self):
+        # CARLA なのに ptp 宣言 -> WARNING (設定ミスの兆候だがデータは使える)
+        r = validate_time_sync(self._sync_platform(False), DataSource.CARLA)
+        assert r.ok
+        assert "time_sync_not_sim_in_carla" in _codes(r, Severity.WARNING)
+
+    def test_real_sim_is_error(self):
+        # 実車に sim 時刻系はありえない -> ERROR
+        r = validate_time_sync(self._sync_platform(True), DataSource.REAL)
+        assert not r.ok
+        assert "time_sync_sim_in_real" in _codes(r, Severity.ERROR)
+
+    def test_unset_time_sync_is_not_checked(self):
+        # time_sync=None は宣言なし。source 整合は問わない (宣言は任意)
+        p = _platform()  # 新フィールド未宣言
+        assert validate_time_sync(p, DataSource.REAL).issues == []
+        assert validate_time_sync(p, DataSource.CARLA).issues == []
+
+    def test_wired_into_validate_drive(self):
+        # validate_drive が time_sync 検証も回す (real x sim = ERROR が混ざる)
+        r = validate_drive(_manifest(), self._sync_platform(True))
+        assert "time_sync_sim_in_real" in _codes(r, Severity.ERROR)
 
 
 class TestValidateDrive:

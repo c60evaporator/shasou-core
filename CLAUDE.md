@@ -191,7 +191,7 @@ gPTP による時刻同期やハードウェアトリガによる撮像タイミ
 時刻補正も行わない。core / recorder の責務は次の 2 つだけ:
 
 1. **どう同期していたかを記録する** — 同期方式・stamp の意味・トリガグループは
-   リグ設計で決まる静的な事実なので platform 定義 (`ChannelSpec`) に宣言する (§3 残タスク)
+   リグ設計で決まる静的な事実なので platform 定義 (`ChannelSpec`) に宣言する (§4.11)
 2. **実際に同期できていたかを測る** — 受信遅延・トリガグループ内のずれを
    health に計測値として残す (良否判定は持たない: §4.4)
 
@@ -223,13 +223,13 @@ gPTP による時刻同期やハードウェアトリガによる撮像タイミ
 | `schemas/topics.py` | MCAP トピック契約をデータとして定義 (型・QoS・記録対象) | RADAR=velocity_radial のみ必須。Depth は gt 配下。QoS は文字列 enum (ROS 非依存)。`recorded=False` = publish されるが録らない |
 | `schemas/manifest.py` | DriveManifest | チャネルは命名規約のみ検証 (実在検証は validation)。`tags` は source 固有の分類軸を吸収する自由 KV (§4.9) |
 | `schemas/trajectory.py` | 軌跡成果物スキーマ | 選択肢 B: 1 drive 1 対多 backend |
-| `schemas/platform.py` | Platform/ChannelSpec/CameraConfig | 構成の**宣言** (公称値・型参照・期待レート `expected_hz`)。実測値は calibration 側。車両パラメータは vehicle.py |
+| `schemas/platform.py` | Platform/ChannelSpec/CameraConfig/TimeSyncMethod/StampReference | 構成の**宣言** (公称値・型参照・期待レート `expected_hz`・時刻同期 §4.11)。実測値は calibration 側。車両パラメータは vehicle.py。`trigger_groups()` が基準チャネル規則を 1 か所に集約 |
 | `schemas/vehicle.py` | VehicleType/Vehicle/CanSpec/VehicleDimensions | 車種の公称値+CAN デフォルトと個体の CAN 上書き。`effective_can_spec` で実効仕様を合成 (フリート運用) |
 | `schemas/calibration.py` | CalibrationSet/SensorCalibEntry/CameraIntrinsics/SensorExtrinsics | キャリブ 1 回ごとの**実測値** (車両個体固有。`vehicle` 必須)。token は derived_token で決定的生成 |
 | `schemas/events.py` | EventTag (events.jsonl 1 行 = ROS EventTag ペイロード) | type=閉じた enum / source=str (規約強制) / label=自由。timestamp のみ strict |
-| `schemas/health.py` | TopicStat/TopicStats/DiskStats (topic_stats.json) | 計測値の器。良否判定は持たない (閾値は呼び出し側) |
+| `schemas/health.py` | TopicStat/TopicStats/DiskStats/TimingStats/Histogram/TriggerGroupSkew (topic_stats.json) | 計測値の器。良否判定は持たない (閾値は呼び出し側)。受信遅延・トリガずれの計測は §4.11。ヒストグラムは自己記述 edges |
 | `io/trajectory_io.py` | Parquet 読み書き (extra) | pyarrow 依存はここだけ |
-| `validation.py` | 横断検証 (manifest×platform×calib×topics) | Issue リストを返す (例外投げない) |
+| `validation.py` | 横断検証 (manifest×platform×calib×topics×時刻同期) | Issue リストを返す (例外投げない)。`validate_time_sync` は宣言と source の矛盾を拾う (§4.11) |
 | `scripts/export_jsonschema.py` | 全スキーマの JSON Schema 生成 / `--check` | 出力は決定的 (sort_keys)。生成物は手編集禁止 |
 | `scripts/check_dependencies.py` | 依存規律の番人 (§1.1) | io を除く全モジュールを pyarrow 抜きで import |
 | `jsonschema/v1/*.json` | 上記の生成物 (コミット対象) | 手で書かない。CI が差分ゼロを検証 |
@@ -239,59 +239,11 @@ gPTP による時刻同期やハードウェアトリガによる撮像タイミ
 | 箇所 | やること |
 |---|---|
 | `validation.py` の `TODO(next)` | `ChannelSpec.nominal_mount` (設計搭載位置) と `SensorExtrinsics` (実測) の乖離検証。許容閾値 (並進 [m] / 回転 [rad]) の設計が必要 |
-| `schemas/platform.py` (0.6.0) | 時刻同期の**宣言**を `ChannelSpec` に追加 (§2.7)。下記「時刻同期の宣言」参照 |
-| `schemas/health.py` (0.6.0) | 時刻同期の**計測値の器**を追加 (§2.7)。下記「時刻同期の計測」参照 |
-| `validation.py` (0.6.0) | 同期宣言の横断検証。下記参照 |
 | OpenLABEL プロファイル (要設計) | studio の内部表現と出力で共有する shasou の OpenLABEL 規約 (§7.5)。置き場所 (frames.py に座標系名を足すか、新モジュールか) から設計する |
 | 同期状態トピック (後回し) | PTP のロック状態・マスターとの時刻差を時系列で残す `sync/status` 契約。別ノードが publish し recorder は録るだけ (recorder が ptp4l 等を直接叩かない)。必要になってから topics.py に追加 |
 
-#### 時刻同期の宣言 (`schemas/platform.py`)
-すべて Optional で追加する (既存の platform 定義は壊れない)。語彙の enum は
-platform.py を定義元とする。
-
-```python
-class TimeSyncMethod(str, Enum):
-    NONE = "none"                  # 同期なし (ホスト受信時刻を stamp にしている等)
-    NTP = "ntp"
-    PTP = "ptp"                    # gPTP / IEEE 1588
-    DEVICE_CLOCK = "device_clock"  # デバイス時計をホスト時刻へ換算 (RealSense global time 等)
-    SIM = "sim"                    # CARLA 同期モード (全センサ同一 tick)
-
-class StampReference(str, Enum):
-    # header.stamp が取得区間のどの瞬間か。カメラ=露光、LiDAR/RADAR=スキャン
-    ACQUISITION_START = "acquisition_start"
-    ACQUISITION_MID = "acquisition_mid"
-    ACQUISITION_END = "acquisition_end"
-    HOST_RECEIVE = "host_receive"  # 取得時刻ではなくホスト受信時刻 (同期品質は最低)
-
-# ChannelSpec に追加
-time_sync: Optional[TimeSyncMethod] = None
-stamp_reference: Optional[StampReference] = None
-trigger_group: Optional[str] = None          # 同一トリガで取得するチャネルの組 (小文字 snake_case)
-trigger_phase_offset_ns: Optional[int] = None  # グループ基準からの意図した位相差
-                                               # (LiDAR 回転位相に合わせたカメラトリガ等)
-```
-
-- `trigger_phase_offset_ns` は `trigger_group` 指定時のみ許す (model_validator)
-- 宣言は**構成上の事実**であって計測値ではない (§4.1 の宣言/実測の切り分けと同じ)
-- 変更は SCHEMA_VERSION 0.6.0 (追加のみ)。jsonschema は v1 のまま
-
-#### 時刻同期の計測 (`schemas/health.py`)
-計測値の器に徹する (§4.4)。recorder はオンライン累積 (O(1) メモリ) で埋めるので、
-分位点は固定ビンのヒストグラムで持つ (全サンプルを保持しない)。
-
-- `TopicStat` に受信遅延 (`log_time − header.stamp`) の統計: min / max / mean と
-  固定ビン (対数スケール) のヒストグラム。header.stamp を持つトピックのみ。
-  **負値を許す** (負や大きな定数オフセットは「時計が合っていない」「ドライバが受信
-  時刻を stamp にしている」「PTP が外れた」の兆候で、それを検出するための値だから)
-- トリガグループごとのずれ (`TriggerGroupSkew` 等): グループ内チャネルの stamp 差の
-  min / max / mean とヒストグラム。recorder の値は近似 (直近数件のリングバッファで
-  対応付け)。**正確な値は studio が取り込み時に bag から算出**する (bag が正: §2.1)
-
-#### 同期宣言の横断検証 (`validation.py`)
-- 同じ `trigger_group` のチャネルが 1 つしかない → WARNING (グループの意味が無い)
-- source=carla で `time_sync` が `sim` 以外 → WARNING
-- source=real で `time_sync=sim` → ERROR
+時刻同期の宣言 (platform.py) / 計測の器 (health.py) / 横断検証 (validation.py) は
+0.6.0 で実装済み。確定した設計判断は §4.11 を参照。
 
 ---
 
@@ -387,6 +339,55 @@ v1 のまま)。
 なく独立フラグにしたのは、role が「どのソースに存在するか」の軸で、「録るか」は
 それと直交するため (`/tf` は実車・CARLA 両方に存在して両方で録らない)。
 除外リスト定数にしなかったのは、契約の属性を契約の外側に置くことになるため。
+
+### 4.11 時刻同期: 宣言と計測の器 (§2.7 の具体化)
+時刻同期は「行わず、記録し、測る」(§2.7)。その宣言 (platform) と計測 (health) を
+0.6.0 で追加した (すべて Optional。0.5.0 の platform / topic_stats はそのまま読める)。
+確定した判断:
+
+- **宣言 (`ChannelSpec`)**: `time_sync` (`TimeSyncMethod`) / `stamp_reference`
+  (`StampReference`) / `trigger_group` / `trigger_phase_offset_ns`。語彙 enum は
+  platform.py が定義元。宣言は**構成上の事実**であって計測値ではない (§4.1 の
+  宣言/実測の切り分けと同じ)。`trigger_phase_offset_ns` は `trigger_group` 指定時
+  のみ許す (model_validator)。`trigger_group` の命名規約は events の `source` /
+  manifest の `tags` と同じ snake_case を強制するが、定数 `TRIGGER_GROUP_PATTERN`
+  は platform.py にローカルに置く (events からの import が誤読を招くため: §4.9 と同じ)。
+- **`trigger_phase_offset_ns` は基準チャネルからの相対値ではなくチャネルごとの
+  絶対値**とする。グループ共通のトリガ時刻から見た、このチャネルの意図した stamp
+  の位相差。基準チャネルの選び方 (下記) に offset の値を依存させないため。
+- **基準チャネルは `Platform.trigger_groups()` が返すリストの先頭** (= sensor_rig の
+  出現順先頭)。recorder (収録中の近似 skew) と studio (bag からの正確な算出) が
+  同じ基準でずれを計算できるよう、基準の決め方を core のこの 1 か所だけに置く。
+  1 チャネルしかないグループも返す (良否判定は validation の責務)。
+- **計測 (`TopicStat.stamp_latency` / `TopicStats.trigger_group_skews`)**: 計測値の
+  器に徹する (§4.4)。recorder はオンライン累積 (O(1) メモリ) で埋めるので、分布は
+  `Histogram` (固定ビン) で近似し全サンプルは保持しない。skew は recorder では
+  近似 (リングバッファ対応付け)、正確な値は studio が bag から算出 (bag が正: §2.1)。
+  skew の残差は `(stamp_ch − offset_ch) − (stamp_ref − offset_ref)` で符号付き、
+  offset が None のチャネルは 0 とみなす。
+- **`Histogram` は edges をファイル自身に持つ** (自己記述的)。既定ビン
+  `DEFAULT_TIMING_BIN_EDGES_NS` を将来変えても、過去のファイルは自分の edges で
+  解釈できる。`TimingStats` の min/max/mean は ns 整数、count=0 なら他は None。
+- **ヒストグラムの edges と latency/skew は負値を許す**。受信遅延やずれが負になる
+  のは「時計が合っていない」「ドライバが受信時刻を stamp にしている」「PTP が
+  外れた」の兆候で、それを検出するための値だから捨てない (器なので判定はしない)。
+- **矛盾した計測値はモデルの validator で拒否する**。良否判定 (§4.4) ではなく整合性の
+  検査で、対象は: histogram がある場合の合計と count の不一致、min ≤ mean ≤ max の
+  違反、count=0 なのに min/max/mean/histogram がある、グループ / チャネルの重複、
+  基準チャネル自身が `channels` にある。**platform との突き合わせ** (channels が実際に
+  そのグループのメンバーか等) はモデルでは行わず validation.py の責務とする。
+- **`unmatched_count` はチャネル側 (`ChannelSkew`) だけが持つ**。そのチャネルの
+  メッセージのうち基準 stamp と対応付けられなかった件数で、`residual.count +
+  unmatched_count` = 集計対象になったそのチャネルの件数。フレーム落ちの指標ではない
+  (それは `TopicStat.drop_rate`)。グループ側に置かないのは、1 チャネルのフレーム
+  落ちが現れず、drop_rate と役割が重なるうえ、基準 stamp ごとの対応付け状態を追う
+  実装コストに見合わないため。
+- **横断検証 (`validate_time_sync`)**: 宣言だけで分かる矛盾を拾う。単独 trigger_group
+  → WARNING、source=carla で `time_sync` が sim 以外 (None は除く) → WARNING、
+  source=real で `time_sync=sim` → ERROR。**同じ trigger_group 内で `expected_hz` が
+  異なる** (いずれも指定ありの場合) → WARNING (同一トリガなら周期は同じはずで、違うと
+  「最も近い基準 stamp」との対応付けが成り立たない)。`time_sync=None` は宣言なしとして source
+  整合を問わない。重大度の非対称は §4.6 と同じ。`validate_drive` に組み込み済み。
 
 ---
 
@@ -556,7 +557,7 @@ studio の取り込み・出力と外部ツールが共有する規約。少な�
 
 ```bash
 pip install -e ".[dev,io]"     # 開発セットアップ
-pytest                          # 全テスト (現在 258 件。io 無しだと 1 件 skip)
+pytest                          # 全テスト (現在 342 件。io 無しだと 1 件 skip)
 python scripts/export_jsonschema.py           # JSON Schema 再生成
 python scripts/export_jsonschema.py --check   # 生成物がコードと一致するか
 ```

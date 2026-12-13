@@ -9,6 +9,8 @@ from shasou_core.schemas.platform import (
     CameraIntrinsicsModel,
     ChannelSpec,
     Platform,
+    StampReference,
+    TimeSyncMethod,
 )
 
 
@@ -157,3 +159,133 @@ class TestPlatform:
         p = Platform(**_platform())
         restored = Platform.model_validate(p.model_dump())
         assert restored == p
+
+
+class TestTimeSyncDeclaration:
+    """時刻同期の宣言 (§2.7)。すべて Optional で、既存定義を壊さない。"""
+
+    def test_defaults_are_none(self):
+        spec = ChannelSpec(channel="LIDAR_TOP", modality=Modality.LIDAR)
+        assert spec.time_sync is None
+        assert spec.stamp_reference is None
+        assert spec.trigger_group is None
+        assert spec.trigger_phase_offset_ns is None
+
+    def test_accepts_declaration(self):
+        spec = ChannelSpec(
+            channel="CAM_FRONT", modality=Modality.CAMERA,
+            time_sync=TimeSyncMethod.PTP,
+            stamp_reference=StampReference.ACQUISITION_MID,
+            trigger_group="front_rig",
+            trigger_phase_offset_ns=5_000_000,
+        )
+        assert spec.time_sync == TimeSyncMethod.PTP
+        assert spec.stamp_reference == StampReference.ACQUISITION_MID
+        assert spec.trigger_group == "front_rig"
+        assert spec.trigger_phase_offset_ns == 5_000_000
+
+    def test_negative_phase_offset_allowed(self):
+        # 位相差は基準より早いトリガで負にもなりうる
+        spec = ChannelSpec(
+            channel="CAM_FRONT", modality=Modality.CAMERA,
+            trigger_group="rig", trigger_phase_offset_ns=-2_000_000,
+        )
+        assert spec.trigger_phase_offset_ns == -2_000_000
+
+    def test_phase_offset_without_group_rejected(self):
+        with pytest.raises(ValidationError):
+            ChannelSpec(
+                channel="CAM_FRONT", modality=Modality.CAMERA,
+                trigger_phase_offset_ns=1_000_000,
+            )
+
+    def test_phase_offset_zero_still_requires_group(self):
+        # 0 でも「指定された」扱い (None との差を区別する)
+        with pytest.raises(ValidationError):
+            ChannelSpec(
+                channel="CAM_FRONT", modality=Modality.CAMERA,
+                trigger_phase_offset_ns=0,
+            )
+
+    @pytest.mark.parametrize("bad", ["Front_Rig", "front rig", "1rig", "front-rig", ""])
+    def test_invalid_trigger_group_name_rejected(self, bad):
+        with pytest.raises(ValidationError):
+            ChannelSpec(
+                channel="CAM_FRONT", modality=Modality.CAMERA, trigger_group=bad,
+            )
+
+    def test_roundtrip_with_sync_fields(self):
+        spec = ChannelSpec(
+            channel="CAM_FRONT", modality=Modality.CAMERA,
+            time_sync=TimeSyncMethod.SIM,
+            stamp_reference=StampReference.ACQUISITION_START,
+            trigger_group="sim_tick", trigger_phase_offset_ns=0,
+        )
+        assert ChannelSpec.model_validate_json(spec.model_dump_json()) == spec
+        # YAML 経由と等価な dict (enum は素の文字列になる)
+        assert ChannelSpec.model_validate(spec.model_dump(mode="json")) == spec
+
+    @pytest.mark.parametrize("field", ["time_sync", "stamp_reference"])
+    def test_unknown_vocabulary_rejected(self, field):
+        with pytest.raises(ValidationError):
+            ChannelSpec(
+                channel="CAM_FRONT", modality=Modality.CAMERA, **{field: "gptp"})
+
+    def test_0_5_0_platform_reads_without_sync_fields(self):
+        # 0.5.0 形式 (新フィールド無し) の dict がそのまま読める
+        legacy = {
+            "platform_id": "platform_legacy",
+            "vehicle_type": "lincoln_mkz",
+            "sensor_rig": [
+                {"channel": "CAM_FRONT", "modality": "camera"},
+                {"channel": "LIDAR_TOP", "modality": "lidar"},
+            ],
+        }
+        p = Platform.model_validate(legacy)
+        assert p.channel_names() == {"CAM_FRONT", "LIDAR_TOP"}
+        assert all(c.time_sync is None for c in p.sensor_rig)
+        assert p.trigger_groups() == {}
+
+
+class TestTriggerGroups:
+    """Platform.trigger_groups(): 出現順と基準チャネルの規則を core に 1 か所だけ置く。"""
+
+    def _rig(self):
+        # sensor_rig 中の出現順: CAM_FRONT, LIDAR_TOP (同一グループ), RADAR_FRONT (別)
+        return [
+            ChannelSpec(channel="CAM_FRONT", modality=Modality.CAMERA,
+                        trigger_group="front", trigger_phase_offset_ns=5_000_000),
+            ChannelSpec(channel="LIDAR_TOP", modality=Modality.LIDAR,
+                        trigger_group="front"),
+            ChannelSpec(channel="RADAR_FRONT", modality=Modality.RADAR,
+                        trigger_group="radar"),
+            ChannelSpec(channel="CAM_BACK", modality=Modality.CAMERA),  # グループ無し
+        ]
+
+    def test_groups_exclude_ungrouped(self):
+        p = Platform(platform_id="p", vehicle_type="v", sensor_rig=self._rig())
+        groups = p.trigger_groups()
+        assert set(groups) == {"front", "radar"}
+
+    def test_order_follows_sensor_rig_and_reference_is_first(self):
+        p = Platform(platform_id="p", vehicle_type="v", sensor_rig=self._rig())
+        groups = p.trigger_groups()
+        # front グループは sensor_rig の出現順 = [CAM_FRONT, LIDAR_TOP]、先頭が基準
+        assert [c.channel for c in groups["front"]] == ["CAM_FRONT", "LIDAR_TOP"]
+        assert groups["front"][0].channel == "CAM_FRONT"
+
+    def test_singleton_group_returned(self):
+        # 1 チャネルしかないグループも返す (良否判定は validation の責務)
+        p = Platform(platform_id="p", vehicle_type="v", sensor_rig=self._rig())
+        assert [c.channel for c in p.trigger_groups()["radar"]] == ["RADAR_FRONT"]
+
+    def test_reference_follows_sensor_rig_order(self):
+        # 基準は sensor_rig の順序で決まる (LIDAR を先に置けば LIDAR が基準)
+        rig = [
+            ChannelSpec(channel="LIDAR_TOP", modality=Modality.LIDAR,
+                        trigger_group="front"),
+            ChannelSpec(channel="CAM_FRONT", modality=Modality.CAMERA,
+                        trigger_group="front"),
+        ]
+        p = Platform(platform_id="p", vehicle_type="v", sensor_rig=rig)
+        assert p.trigger_groups()["front"][0].channel == "LIDAR_TOP"

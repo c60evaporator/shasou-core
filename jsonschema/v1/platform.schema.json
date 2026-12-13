@@ -121,6 +121,56 @@
           ],
           "default": null,
           "description": "base_link 基準の設計搭載位置 (公称値)。カメラは光学フレーム。実測搭載位置は calibration 側"
+        },
+        "stamp_reference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StampReference"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "header.stamp が取得区間のどの瞬間を指すか (露光開始/中央/終了 等)"
+        },
+        "time_sync": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeSyncMethod"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "このチャネルの時刻同期方式 (gPTP / sim 等)。宣言は任意"
+        },
+        "trigger_group": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "同一トリガで取得するチャネルの組 (小文字 snake_case)。同じ値を持つチャネルが 1 つのトリガグループを成す",
+          "title": "Trigger Group"
+        },
+        "trigger_phase_offset_ns": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "trigger_group 共通トリガからの意図した位相差 [ns] (チャネルごとの絶対値)。trigger_group 指定時のみ許可",
+          "title": "Trigger Phase Offset Ns"
         }
       },
       "required": [
@@ -189,6 +239,29 @@
       ],
       "title": "QuaternionXYZW",
       "type": "object"
+    },
+    "StampReference": {
+      "description": "header.stamp が取得区間のどの瞬間を指すか (構成上の宣言。§2.7)。\n\nカメラは露光、LiDAR / RADAR はスキャンの、どの瞬間かを宣言する。stamp を\n書き換えたり補正したりはしない (§2.1)。",
+      "enum": [
+        "acquisition_start",
+        "acquisition_mid",
+        "acquisition_end",
+        "host_receive"
+      ],
+      "title": "StampReference",
+      "type": "string"
+    },
+    "TimeSyncMethod": {
+      "description": "チャネルの時刻同期方式 (構成上の宣言。§2.7)。\n\n「どう同期していたか」という**リグ設計で決まる静的な事実**を宣言する。\ncore / recorder は同期処理そのものは行わない (ドライバ / OS の責務)。",
+      "enum": [
+        "none",
+        "ntp",
+        "ptp",
+        "device_clock",
+        "sim"
+      ],
+      "title": "TimeSyncMethod",
+      "type": "string"
     },
     "Vector3": {
       "additionalProperties": false,

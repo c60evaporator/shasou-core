@@ -12,6 +12,7 @@
 4. (bag 検証用) 実トピック集合が source 別トピック契約を満たすか
 5. platform の構成宣言 (ChannelSpec) と calibration の実測値が整合するか
 6. manifest が指す車両個体 (Vehicle) と所属 platform・ID が整合するか
+7. platform の時刻同期宣言が矛盾しないか (トリガグループの構成・source との整合)
 
 設計方針
 --------
@@ -32,8 +33,9 @@ from enum import Enum
 
 from .constants import channel_modality
 from .schemas.calibration import CalibrationSet
+from .schemas.common import DataSource
 from .schemas.manifest import DriveManifest
-from .schemas.platform import Platform
+from .schemas.platform import Platform, TimeSyncMethod
 from .schemas.vehicle import Vehicle
 from .schemas.topics import (
     ALL_CONTRACTS,
@@ -478,6 +480,76 @@ def validate_vehicle_consistency(
 
 
 # --------------------------------------------------------------------------
+# 6. platform x source: 時刻同期の宣言 (§2.7)
+# --------------------------------------------------------------------------
+
+
+def validate_time_sync(platform: Platform, source: DataSource) -> ValidationResult:
+    """platform の時刻同期宣言 (§2.7) が source と整合するか。
+
+    宣言は構成上の事実なので (§4.1 の宣言/実測の切り分けと同じ)、ここでは宣言
+    だけで判定できる矛盾を拾う。実際に同期できていたかの計測は health の責務。
+
+    - 同じ trigger_group にチャネルが 1 つしかない -> WARNING
+      (グループは「同一トリガで取れる複数チャネル」を表すので、単独では意味が無い。
+      ただし収録は成立しうるので WARNING)
+    - 同じ trigger_group 内で expected_hz が異なる -> WARNING
+      (同一トリガなら周期は同じはず。違うと「最も近い基準 stamp」との対応付けが
+      成り立たず、skew の値が意味を失う。expected_hz が None のチャネルは比較しない)
+    - source=carla で time_sync が sim 以外 -> WARNING
+      (CARLA は同期モードで全センサ同一 tick。別方式の宣言は設定ミスの兆候だが、
+      宣言が実体とずれているだけで収録データ自体は使える)
+    - source=real で time_sync=sim -> ERROR
+      (実車に sim 時刻系は存在しない。宣言が根本的に誤っている)
+
+    time_sync が None (未宣言) のチャネルは source 整合を問わない。宣言は任意
+    なので (§2.7)、未記入を矛盾とは扱わない。重大度の非対称は §4.6 と同じ考え方
+    (「取り込めなくなるもの」= ERROR、「構成・運用で変わりうるもの」= WARNING)。
+    """
+    result = ValidationResult()
+
+    for group, specs in platform.trigger_groups().items():
+        if len(specs) == 1:
+            result.add(
+                Severity.WARNING, "trigger_group_singleton",
+                f"trigger_group {group!r} にチャネルが 1 つしかない "
+                f"({specs[0].channel})。グループの意味が無い",
+                trigger_group=group, channel=specs[0].channel,
+            )
+
+        rates = {
+            s.channel: s.expected_hz for s in specs if s.expected_hz is not None
+        }
+        if len(set(rates.values())) > 1:
+            detail = ", ".join(f"{ch}={hz}" for ch, hz in rates.items())
+            result.add(
+                Severity.WARNING, "trigger_group_rate_mismatch",
+                f"trigger_group {group!r} 内で expected_hz が異なる ({detail})。"
+                "同一トリガなら周期は同じはず",
+                trigger_group=group, expected_hz=rates,
+            )
+
+    for spec in platform.sensor_rig:
+        if spec.time_sync is None:
+            continue
+        if source == DataSource.CARLA and spec.time_sync != TimeSyncMethod.SIM:
+            result.add(
+                Severity.WARNING, "time_sync_not_sim_in_carla",
+                f"{spec.channel}: source=carla だが time_sync="
+                f"{spec.time_sync.value} (sim 以外)",
+                channel=spec.channel, time_sync=spec.time_sync.value,
+            )
+        elif source == DataSource.REAL and spec.time_sync == TimeSyncMethod.SIM:
+            result.add(
+                Severity.ERROR, "time_sync_sim_in_real",
+                f"{spec.channel}: source=real に time_sync=sim は不正 "
+                "(実車に sim 時刻系は存在しない)",
+                channel=spec.channel,
+            )
+    return result
+
+
+# --------------------------------------------------------------------------
 # 統合エントリポイント
 # --------------------------------------------------------------------------
 
@@ -496,6 +568,7 @@ def validate_drive(
     保留し、issues を記録する (以前議論した部分受理はこの結果を見て呼び出し側が判断)。
     """
     result = validate_manifest_against_platform(manifest, platform)
+    result.merge(validate_time_sync(platform, manifest.source))
     if calibration is not None:
         result.merge(validate_calibration_coverage(manifest, platform, calibration))
         result.merge(validate_calibration_against_platform(platform, calibration))
